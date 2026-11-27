@@ -1,63 +1,102 @@
 // ======================================================================
-// Verificação de acesso — só admin pode ficar nesta página
-// Roda antes de qualquer outra coisa no arquivo, de propósito.
+// Configurações (só admin)
+// Tudo vem da API. As alterações ficam na tela e só vão no "Salvar e sair".
 // ======================================================================
 
-const token = localStorage.getItem('token');
 
-// GET /usuarios/me (futuro) — o backend confirmaria, com o token em mãos, se quem
-// está pedindo é admin ou não. Por enquanto simula isso localmente (mesma ideia do
-// usuarioEhAdmin() no fileManager.js), mas já devolvendo uma Promise — a MESMA
-// convenção "apiX() devolve Promise" que o resto deste arquivo já usa.
-function apiVerificarAdmin() {
-    // TODO: trocar por algo tipo:
-    //   fetch('/api/usuarios/me', { headers: { Authorization: `Bearer ${token}` } })
-    //       .then(r => r.ok ? r.json() : Promise.reject())
-    //       .then(dados => dados.isADM)
-    // O backend ainda não tem essa rota nem a claim "isADM" no token — mesmo TODO
-    // já deixado no fileManager.js, perto do usuarioEhAdmin().
-    if (token === 'testMode') return Promise.resolve(true);
+// ---- Sessão e requisições ----
 
-    const payload = decodificarPayloadToken(token);
-    return Promise.resolve(!!(payload && payload.isADM));
+// ---- Sessão e requisições ----
+
+// A API exige este cabeçalho em quem altera dados (proteção contra CSRF)
+const CABECALHO_API = { 'X-Requested-With': 'nexuslocal' };
+
+function voltarParaLoguin() {
+    window.location.href = 'index.html';
 }
 
-// Mesmo helper de decodificar JWT usado no fileManager.js — repetido aqui porque
-// essa página carrega um script separado (não reaproveita o outro arquivo).
-function decodificarPayloadToken(tokenJwt) {
-    try {
-        const partePayload = tokenJwt.split('.')[1];
-        const jsonPayload = atob(partePayload.replace(/-/g, '+').replace(/_/g, '/'));
-        return JSON.parse(jsonPayload);
-    } catch (erro) {
-        return null;
+// fetch com o cookie (vai sozinho) e o cabeçalho anti-CSRF; 401 volta pro loguin
+async function apiFetch(url, opcoes = {}) {
+    const resposta = await fetch(url, {
+        ...opcoes,
+        headers: { ...opcoes.headers, ...CABECALHO_API }
+    });
+
+    if (resposta.status === 401) {
+        voltarParaLoguin();
+        throw new Error('Sessão expirada');
     }
+    return resposta;
 }
 
+// JSON na ida e na volta; status de erro vira exceção
+async function apiJson(url, metodo = 'GET', corpo = null) {
+    const opcoes = { method: metodo };
+    if (corpo !== null) {
+        opcoes.headers = { 'Content-Type': 'application/json' };
+        opcoes.body = JSON.stringify(corpo);
+    }
+
+    const resposta = await apiFetch(url, opcoes);
+    if (!resposta.ok) {
+        let detalhe = '';
+        try {
+            const corpoErro = await resposta.json();
+            if (typeof corpoErro.detail === 'string') detalhe = corpoErro.detail;
+        } catch (erro) { }
+
+        const falha = new Error(`${metodo} ${url} (${resposta.status})`);
+        falha.detalhe = detalhe;   // texto que a API mandou
+        throw falha;
+    }
+
+    const texto = await resposta.text();
+    return texto ? JSON.parse(texto) : null;
+}
+
+function tratarErro(erro) {
+    console.log(erro);
+    alert('Erro ao falar com a API: ' + erro.message + (erro.detalhe ? '\n' + erro.detalhe : ''));
+}
+
+
+// ---- Acesso só de admin ----
+
+// Só interface: quem barra de verdade é a API (/admin/* devolve 403)
 async function verificarAcessoAdmin() {
-    if (!token) {
-        window.location.href = 'index.html'; // nem logado — manda pro login
-        return;
-    }
+    try {
+        const resposta = await fetch('/api/me');
+        if (!resposta.ok) {
+            voltarParaLoguin();
+            return false;
+        }
 
-    const ehAdmin = await apiVerificarAdmin();
+        const eu = await resposta.json();
+        if (eu.precisa_trocar_senha) {
+            voltarParaLoguin();
+            return false;
+        }
 
-    if (!ehAdmin) {
-        alert('Você não tem permissão para acessar as configurações.');
-        window.location.href = 'areaArquivos.html';
-        return; // fica escondido — nem revela o conteúdo antes de sair da página
+        if (!eu.isADM) {
+            alert('Você não tem permissão para acessar as configurações.');
+            window.location.href = 'areaArquivos.html';
+            return false;
+        }
+    } catch (erro) {
+        console.log('Erro ao verificar o login:', erro);
+        return false;
     }
 
     document.body.style.visibility = 'visible';
+    return true;
 }
 
-verificarAcessoAdmin();
 
+// ---- Abas ----
 
 const tabInfo = document.getElementById('tabInfo');
 const tabUsuarios = document.getElementById('tabUsuarios');
 const tabEspecificacoes = document.getElementById('tabEspecificacoes');
-
 
 function mostrarInfo() {
     tabInfo.style.display = '';
@@ -77,124 +116,31 @@ function mostrarEspecificações() {
     tabEspecificacoes.style.display = '';
 }
 
-function salvar_e_sair(){
-    //Aqui manda os dados novos para a Nuvem na API
-    const espaco = document.getElementById('inputEspacoMaximo');
-    const kb = converterParaKb(espaco.value);
-    //mandar com fecth kb para novo tamanho da nuvem se houver, 
-    //e novos usuarios com suas permições se houver, atuais MOCK_USUARIOS_DB e MOCK_ACESSOS_PASTA.
-    //nada vai ser realmente salvo de verdade pois é apenas simulação essa função.
-    window.location.href = 'areaArquivos.html';
-}
+
+// ---- Estado ----
+
+let usuariosServidor = [];          // como está no banco (aba Info usa esta)
+let usuarios = [];                  // cópia de trabalho, com alterações pendentes
+let removidos = [];                 // ids a apagar no "Salvar e sair"
+let pastasPlanas = [];              // {id, nome, Pasta_pai_id}
+let arvorePastas = [];              // mesma lista, em árvore
+const permissoes = {};              // usuarioId -> { pastaId: {pode_ler, pode_escrever} }
+const permissoesAlteradas = new Set();
+let espacoMaximoPendenteKb = null;  // null = não mudou
+let proximoIdTemporario = -1;       // ids negativos = usuário ainda não criado
+
+const estadoInfo = {
+    tipoGrafico: 'escrita',
+    periodo: 'hoje',
+    usuarioSelecionadoId: null,
+};
+
+const estadoUsuarios = {
+    usuarioSelecionadoId: null,
+};
 
 
-// ======================================================================
-// "API" simulada da aba Info
-//
-// A ideia: as funções apiBuscarX() abaixo têm a MESMA forma que uma
-// chamada real via fetch() vai ter no futuro — elas retornam uma Promise,
-// então quem usa essas funções (as renderX() logo abaixo) já escreve o
-// código como se os dados viessem da rede, mesmo eles vindo de arrays
-// locais por enquanto.
-//
-// Quando o FastAPI estiver pronto, a troca é só isso, por exemplo:
-//
-//   function apiBuscarUsuarios() {
-//       return fetch('/api/usuarios').then(r => r.json());
-//   }
-//
-// Nenhuma função de render precisa mudar, porque elas já fazem
-// `await apiBuscarUsuarios()` e tratam o retorno como uma lista comum.
-// ======================================================================
-
-// Simula a tabela Usuario (id, usuario, isADM) + o acesso "rápido" dele à pasta Home
-// (editado direto na tabela da aba Usuários). É a MESMA base usada pela aba Info e
-// pela aba Usuários — centralizar aqui evita ter duas listas de usuário que podem
-// ficar dessincronizadas (ex: apagar um usuário aqui e ele continuar aparecendo lá).
-let MOCK_USUARIOS_DB = [
-    { id: 1, usuario: 'usuario1', isADM: true,  homeLeitura: true,  homeEscrita: true  },
-    { id: 2, usuario: 'usuario2', isADM: false, homeLeitura: false, homeEscrita: true  },
-    { id: 3, usuario: 'usuario3', isADM: false, homeLeitura: true,  homeEscrita: false },
-];
-
-// GET /usuarios (futuro) provavelmente devolveria só os nomes pra quem só precisa
-// disso (como a aba Info) — essa função já isola essa parte.
-function listaNomesUsuarios() {
-    return MOCK_USUARIOS_DB.map(u => u.usuario);
-}
-
-// Paleta fixa pro gráfico de pizza: cada usuário pega uma cor pelo índice dele em
-// listaNomesUsuarios() (usuario1 sempre azul, usuario2 sempre laranja, etc.), e essa MESMA
-// cor é usada tanto na fatia da pizza quanto na bolinha ao lado do nome no resumo.
-// Se um dia tiver mais usuários que cores, o `% CORES_GRAFICO.length` faz a lista repetir.
-const CORES_GRAFICO = ['#6fa8dc', '#f6b26b', '#93c47d', '#c27ba0', '#ffd966', '#e06666'];
-
-// Gera uma data ISO relativa a "agora" — assim os filtros de período (hoje/7 dias/1 mês)
-// continuam fazendo sentido não importa em que dia você estiver testando.
-function diasAtras(dias, horas = 12) {
-    const data = new Date();
-    data.setDate(data.getDate() - dias);
-    data.setHours(horas, 0, 0, 0);
-    return data.toISOString();
-}
-
-// Simula um SELECT em LogAcesso já com JOIN em Usuario e Arquivo
-// (é basicamente o formato que a rota GET /log-acesso deve devolver no futuro)
-const MOCK_LOG_ACESSO = [
-    { usuario: 'usuario1', arquivo: 'video_aula_01.mp4',   tipo_acao: 'escrita', tamanho_kb: 15_500_000, data_hora: diasAtras(0) },
-    { usuario: 'usuario1', arquivo: 'thumbnail.png',       tipo_acao: 'leitura', tamanho_kb: 2_048,      data_hora: diasAtras(0, 9) },
-    { usuario: 'usuario1', arquivo: 'roteiro_v2.docx',     tipo_acao: 'leitura', tamanho_kb: 480,        data_hora: diasAtras(4) },
-
-    { usuario: 'usuario2', arquivo: 'projeto_final.zip',   tipo_acao: 'escrita', tamanho_kb: 33_500_000, data_hora: diasAtras(2) },
-    { usuario: 'usuario2', arquivo: 'planilha_custos.xlsx', tipo_acao: 'escrita', tamanho_kb: 340,       data_hora: diasAtras(6) },
-    { usuario: 'usuario2', arquivo: 'briefing.pdf',        tipo_acao: 'leitura', tamanho_kb: 1_200,      data_hora: diasAtras(20) },
-
-    { usuario: 'usuario3', arquivo: 'legenda_pt.srt',      tipo_acao: 'escrita', tamanho_kb: 545_000,    data_hora: diasAtras(1) },
-    { usuario: 'usuario3', arquivo: 'audio_bruto.wav',     tipo_acao: 'leitura', tamanho_kb: 128_000,    data_hora: diasAtras(28) },
-];
-
-// GET /usuarios  (futuro)
-function apiBuscarUsuarios() {
-    return Promise.resolve(listaNomesUsuarios());
-}
-
-// GET /log-acesso/resumo?tipo_acao=escrita&periodo=hoje  (futuro)
-// Retorna o total de KB por usuário, filtrado por tipo de ação e período.
-function apiBuscarResumoUso(tipo, periodo) {
-    const totais = {};
-    listaNomesUsuarios().forEach(usuario => totais[usuario] = 0); // garante que todo mundo aparece, mesmo com 0
-
-    MOCK_LOG_ACESSO
-        .filter(linha => linha.tipo_acao === tipo && dentroDoPeriodo(linha.data_hora, periodo))
-        .forEach(linha => {
-            totais[linha.usuario] = (totais[linha.usuario] || 0) + linha.tamanho_kb;
-        });
-
-    return Promise.resolve(totais);
-}
-
-// GET /log-acesso?usuario=usuario1&periodo=7dias  (futuro)
-function apiBuscarLogsUsuario(usuario, periodo) {
-    const logs = MOCK_LOG_ACESSO
-        .filter(linha => linha.usuario === usuario && dentroDoPeriodo(linha.data_hora, periodo))
-        .sort((a, b) => new Date(b.data_hora) - new Date(a.data_hora)); // mais recente primeiro
-
-    return Promise.resolve(logs);
-}
-
-
-// ---- Helpers de filtro/formatação (esses continuam existindo mesmo com API real) ----
-
-function dentroDoPeriodo(dataHoraISO, periodo) {
-    const agora = new Date();
-    const data = new Date(dataHoraISO);
-    const diffDias = (agora - data) / (1000 * 60 * 60 * 24);
-
-    if (periodo === 'hoje') return data.toDateString() === agora.toDateString();
-    if (periodo === '7dias') return diffDias <= 7;
-    if (periodo === '1mes') return diffDias <= 30;
-    return true;
-}
+// ---- Formatação ----
 
 function formatarTamanho(kb) {
     if (kb >= 1024 * 1024) return (kb / (1024 * 1024)).toFixed(1).replace('.', ',') + 'Gb';
@@ -209,48 +155,85 @@ function formatarData(dataHoraISO) {
     return `${dataFormatada} ${horaFormatada}`;
 }
 
+// "500Gb", "800 Mb", "1,5gb" -> KB (null se inválido)
+function converterParaKb(texto) {
+    const match = texto.trim().match(/^([\d.,]+)\s*(kb|mb|gb)$/i);
+    if (!match) return null;
 
-// ---- Estado atual da aba Info (o que está selecionado agora na tela) ----
+    const numero = parseFloat(match[1].replace(',', '.'));
+    if (isNaN(numero)) return null;
 
-const estadoInfo = {
-    tipoGrafico: 'escrita',
-    periodo: 'hoje',
-    usuarioSelecionado: null,
-};
-
-
-// ---- Funções de render: pegam o resultado da "API" e escrevem no DOM ----
-
-async function renderResumoUso() {
-    const totais = await apiBuscarResumoUso(estadoInfo.tipoGrafico, estadoInfo.periodo);
-    const nomes = listaNomesUsuarios();
-
-    const container = document.getElementById('resumoUsuarios');
-    container.innerHTML = '';
-
-    nomes.forEach((usuario, i) => {
-        const cor = CORES_GRAFICO[i % CORES_GRAFICO.length];
-        const p = document.createElement('p');
-        p.innerHTML = `<span class="pontoCorUsuario" style="background-color:${cor};"></span>` +
-                      `<span class="nomeUsuarioResumo">${usuario}:</span> ` +
-                      `<span class="valorUsoResumo">${formatarTamanho(totais[usuario])}</span>`;
-        container.appendChild(p);
-    });
-
-    // Reaproveita os mesmos `totais` que acabamos de buscar — não faz sentido
-    // chamar a "API" de novo só pra desenhar o gráfico com os mesmos números.
-    renderGraficoPizza(totais, nomes);
+    const unidade = match[2].toLowerCase();
+    if (unidade === 'gb') return Math.round(numero * 1024 * 1024);
+    if (unidade === 'mb') return Math.round(numero * 1024);
+    return Math.round(numero);
 }
 
-// Pinta o #graficoCirculo com um conic-gradient: uma "fatia" de cor por usuário,
-// do tamanho proporcional ao que ele representa do total. O conic-gradient entende
-// as paradas em porcentagem (0% a 100% = 0° a 360°), então só precisamos ir
-// acumulando a porcentagem de cada fatia conforme passamos pelos usuários.
-function renderGraficoPizza(totais, nomes) {
+
+// ======================================================================
+// ABA INFO
+// ======================================================================
+
+// Uma cor por usuário (pelo índice), igual na pizza e no resumo
+const CORES_GRAFICO = ['#6fa8dc', '#f6b26b', '#93c47d', '#c27ba0', '#ffd966', '#e06666'];
+
+// GET /admin/log-acesso/resumo?tipo=escrita&periodo=hoje
+// -> { totais: [{ usuario_id, total_kb }] }
+async function apiBuscarResumoUso(tipo, periodo) {
+    const dados = await apiJson(`/api/admin/log-acesso/resumo?tipo=${tipo}&periodo=${periodo}`);
+
+    const totais = {};
+    usuariosServidor.forEach(u => totais[u.id] = 0); // quem não tem log aparece com 0
+    dados.totais.forEach(t => totais[t.usuario_id] = Number(t.total_kb));
+    return totais;
+}
+
+// GET /admin/log-acesso?usuario_id=2&periodo=7dias
+// -> { logs: [{ arquivo, tipo_acao, tamanho_kb, data_hora }] }, mais recente primeiro
+async function apiBuscarLogsUsuario(usuarioId, periodo) {
+    const dados = await apiJson(`/api/admin/log-acesso?usuario_id=${usuarioId}&periodo=${periodo}`);
+    return dados.logs;
+}
+
+async function renderResumoUso() {
+    try {
+        const totais = await apiBuscarResumoUso(estadoInfo.tipoGrafico, estadoInfo.periodo);
+
+        const container = document.getElementById('resumoUsuarios');
+        container.innerHTML = '';
+
+        usuariosServidor.forEach((usuario, i) => {
+            const cor = CORES_GRAFICO[i % CORES_GRAFICO.length];
+
+            const p = document.createElement('p');
+            const ponto = document.createElement('span');
+            ponto.className = 'pontoCorUsuario';
+            ponto.style.backgroundColor = cor;
+
+            const nome = document.createElement('span');
+            nome.className = 'nomeUsuarioResumo';
+            nome.textContent = usuario.usuario + ':';
+
+            const valor = document.createElement('span');
+            valor.className = 'valorUsoResumo';
+            valor.textContent = formatarTamanho(totais[usuario.id]);
+
+            p.append(ponto, nome, ' ', valor);
+            container.appendChild(p);
+        });
+
+        renderGraficoPizza(totais);
+    } catch (erro) {
+        tratarErro(erro);
+    }
+}
+
+// conic-gradient: uma fatia por usuário, proporcional ao total
+function renderGraficoPizza(totais) {
     const circulo = document.getElementById('graficoCirculo');
     const miolo = document.getElementById('graficoCirculoMiolo');
 
-    const totalGeral = nomes.reduce((soma, usuario) => soma + totais[usuario], 0);
+    const totalGeral = usuariosServidor.reduce((soma, u) => soma + totais[u.id], 0);
 
     if (totalGeral === 0) {
         circulo.style.background = 'var(--color-surface-1)';
@@ -259,10 +242,10 @@ function renderGraficoPizza(totais, nomes) {
     }
 
     let acumulado = 0;
-    const fatias = nomes.map((usuario, i) => {
+    const fatias = usuariosServidor.map((usuario, i) => {
         const cor = CORES_GRAFICO[i % CORES_GRAFICO.length];
         const inicio = acumulado;
-        acumulado += (totais[usuario] / totalGeral) * 100;
+        acumulado += (totais[usuario.id] / totalGeral) * 100;
         return `${cor} ${inicio}% ${acumulado}%`;
     });
 
@@ -270,30 +253,31 @@ function renderGraficoPizza(totais, nomes) {
     miolo.textContent = formatarTamanho(totalGeral);
 }
 
-async function renderListaUsuarios() {
-    const usuarios = await apiBuscarUsuarios();
+function renderListaUsuarios() {
     const container = document.getElementById('colunaUsuariosLog');
     container.innerHTML = '';
 
-    usuarios.forEach(usuario => {
+    usuariosServidor.forEach(usuario => {
         const item = document.createElement('div');
         item.className = 'usuarioLogItem';
-        item.dataset.user = usuario;
-        item.textContent = usuario + ':';
-        item.onclick = () => selecionarUsuarioLog(item, usuario);
+        item.textContent = usuario.usuario + ':';
+        item.onclick = () => selecionarUsuarioLog(item, usuario.id);
         container.appendChild(item);
     });
 
-    // Seleciona o primeiro usuário da lista automaticamente ao carregar a aba
-    if (usuarios.length > 0) {
-        selecionarUsuarioLog(container.firstElementChild, usuarios[0]);
+    // Seleciona o primeiro ao carregar
+    if (usuariosServidor.length > 0) {
+        selecionarUsuarioLog(container.firstElementChild, usuariosServidor[0].id);
+    } else {
+        estadoInfo.usuarioSelecionadoId = null;
+        renderLogsUsuario();
     }
 }
 
 async function renderLogsUsuario() {
-    const usuario = estadoInfo.usuarioSelecionado;
     const container = document.getElementById('tabelaLogBody');
     const titulo = document.getElementById('tituloLogUsuario');
+    const usuario = usuariosServidor.find(u => u.id === estadoInfo.usuarioSelecionadoId);
 
     if (!usuario) {
         titulo.textContent = 'Selecione um usuário para ver os itens enviados.';
@@ -301,29 +285,30 @@ async function renderLogsUsuario() {
         return;
     }
 
-    titulo.textContent = `Itens enviados por ${usuario}`;
+    titulo.textContent = `Itens enviados por ${usuario.usuario}`;
 
-    const logs = await apiBuscarLogsUsuario(usuario, estadoInfo.periodo);
-    container.innerHTML = '';
+    try {
+        const logs = await apiBuscarLogsUsuario(usuario.id, estadoInfo.periodo);
+        container.innerHTML = '';
 
-    if (logs.length === 0) {
-        const vazio = document.createElement('p');
-        vazio.style.opacity = '0.7';
-        vazio.style.textAlign = 'center';
-        vazio.textContent = 'Nenhum item enviado nesse período.';
-        container.appendChild(vazio);
-        return;
+        if (logs.length === 0) {
+            const vazio = document.createElement('p');
+            vazio.style.opacity = '0.7';
+            vazio.style.textAlign = 'center';
+            vazio.textContent = 'Nenhum item enviado nesse período.';
+            container.appendChild(vazio);
+            return;
+        }
+
+        logs.forEach(log => {
+            const p = document.createElement('p');
+            p.textContent = `${log.arquivo} — ${formatarTamanho(log.tamanho_kb)} — ${formatarData(log.data_hora)}`;
+            container.appendChild(p);
+        });
+    } catch (erro) {
+        tratarErro(erro);
     }
-
-    logs.forEach(log => {
-        const p = document.createElement('p');
-        p.textContent = `${log.arquivo} — ${formatarTamanho(log.tamanho_kb)} — ${formatarData(log.data_hora)}`;
-        container.appendChild(p);
-    });
 }
-
-
-// ---- Handlers dos cliques (chamados pelo onclick no HTML) ----
 
 function alternarTipoGrafico(botao, tipo) {
     document.querySelectorAll('#toggleLeituraEscrita .chipBtn').forEach(b => b.classList.remove('active'));
@@ -342,82 +327,86 @@ function filtrarPeriodo(botao, periodo) {
     renderLogsUsuario();
 }
 
-function selecionarUsuarioLog(item, usuario) {
+function selecionarUsuarioLog(item, usuarioId) {
     document.querySelectorAll('.usuarioLogItem').forEach(u => u.classList.remove('active'));
     item.classList.add('active');
 
-    estadoInfo.usuarioSelecionado = usuario;
+    estadoInfo.usuarioSelecionadoId = usuarioId;
     renderLogsUsuario();
 }
 
-
-// ---- Inicialização ----
-
 function inicializarAbaInfo() {
     renderResumoUso();
-    renderListaUsuarios(); // essa função já dispara a seleção do primeiro usuário e o render do log dele
+    renderListaUsuarios();
 }
 
 
 // ======================================================================
 // ABA USUÁRIOS
-// Mesma lógica da aba Info: dados mockados + funções "apiX" que devolvem
-// Promise, só pra manter o mesmo formato que uma chamada real terá depois.
 // ======================================================================
 
-// Simula a tabela Pasta, já organizada em árvore (cada pasta sabe quem são os filhos).
-// No banco real isso é uma tabela plana com Pasta_id apontando pro pai — aqui já
-// deixamos aninhado porque é mais fácil de desenhar a árvore a partir disso.
-const MOCK_PASTAS = [
-    {
-        id: 1, nome: 'Home',
-        filhos: [
-            {
-                id: 2, nome: 'Edição',
-                filhos: [
-                    { id: 3, nome: 'A editar', filhos: [] },
-                    { id: 4, nome: 'A revisar', filhos: [] },
-                ],
-            },
-            { id: 5, nome: 'Vídeos prontos', filhos: [] },
-        ],
-    },
-];
+// Lista plana (com Pasta_pai_id) -> árvore
+function montarArvore(planas) {
+    const porId = {};
+    planas.forEach(p => porId[p.id] = { ...p, filhos: [] });
 
-// Simula a tabela UsuarioPasta, simplificada por enquanto pra um único booleano
-// "tem acesso" por pasta (o real tem pode_ler/pode_escrever separados — fica de
-// TODO pra quando ligar na API de verdade). Chave = nome do usuário, valor = { pastaId: bool }.
-const MOCK_ACESSOS_PASTA = {
-    usuario1: { 1: true, 2: true, 3: true, 4: true, 5: true },
-    usuario2: { 1: true, 2: true, 3: false, 4: true, 5: false },
-    usuario3: { 1: true, 2: false, 3: false, 4: false, 5: true },
-};
+    const raizes = [];
+    planas.forEach(p => {
+        const no = porId[p.id];
+        if (p.Pasta_pai_id && porId[p.Pasta_pai_id]) {
+            porId[p.Pasta_pai_id].filhos.push(no);
+        } else {
+            raizes.push(no);
+        }
+    });
 
-const estadoUsuarios = {
-    usuarioSelecionado: null,
-};
+    const ordenar = lista => {
+        lista.sort((a, b) => a.nome.localeCompare(b.nome));
+        lista.forEach(no => ordenar(no.filhos));
+    };
+    ordenar(raizes);
+    return raizes;
+}
 
-let proximoIdUsuario = MOCK_USUARIOS_DB.length + 1;
+function usuarioSelecionado() {
+    return usuarios.find(u => u.id === estadoUsuarios.usuarioSelecionadoId) || null;
+}
 
+// GET /admin/usuarios/{id}/permissoes -> { permissoes: [{ pasta_id, pode_ler, pode_escrever }] }
+async function carregarPermissoes(usuarioId) {
+    if (usuarioId < 0 || permissoes[usuarioId]) return; // novo ou já carregado
 
-// ---- Render: tabela de usuários ----
+    const dados = await apiJson(`/api/admin/usuarios/${usuarioId}/permissoes`);
+    permissoes[usuarioId] = {};
+    dados.permissoes.forEach(p => {
+        permissoes[usuarioId][p.pasta_id] = {
+            pode_ler: !!p.pode_ler,
+            pode_escrever: !!p.pode_escrever,
+        };
+    });
+}
 
 function renderTabelaUsuarios() {
     const corpo = document.getElementById('tabelaUsuariosBody');
     corpo.innerHTML = '';
 
-    MOCK_USUARIOS_DB.forEach(usuario => {
+    usuarios.forEach(usuario => {
         const linha = document.createElement('tr');
-        linha.className = 'linhaUsuario' + (usuario.usuario === estadoUsuarios.usuarioSelecionado ? ' active' : '');
-        linha.onclick = () => selecionarUsuario(usuario.usuario);
+        linha.className = 'linhaUsuario' + (usuario.id === estadoUsuarios.usuarioSelecionadoId ? ' active' : '');
+        linha.onclick = () => selecionarUsuario(usuario.id);
 
         const tdNome = document.createElement('td');
-        tdNome.textContent = usuario.usuario + ':';
+        tdNome.textContent = usuario.usuario + (usuario.novo ? ' (novo)' : '') + ':';
         linha.appendChild(tdNome);
 
-        linha.appendChild(criarCelulaCheckboxUsuario(usuario, 'homeLeitura'));
-        linha.appendChild(criarCelulaCheckboxUsuario(usuario, 'homeEscrita'));
-        linha.appendChild(criarCelulaCheckboxUsuario(usuario, 'isADM'));
+        const tdAdmin = document.createElement('td');
+        const checkAdmin = document.createElement('input');
+        checkAdmin.type = 'checkbox';
+        checkAdmin.checked = usuario.isADM;
+        checkAdmin.onclick = (evento) => evento.stopPropagation(); // não seleciona a linha
+        checkAdmin.onchange = () => alternarAdmin(usuario);
+        tdAdmin.appendChild(checkAdmin);
+        linha.appendChild(tdAdmin);
 
         const tdRemover = document.createElement('td');
         const btnRemover = document.createElement('button');
@@ -425,8 +414,8 @@ function renderTabelaUsuarios() {
         btnRemover.className = 'btnRemoverUsuario';
         btnRemover.textContent = 'x';
         btnRemover.onclick = (evento) => {
-            evento.stopPropagation(); // senão o clique também "seleciona" a linha que acabamos de apagar
-            removerUsuario(usuario.usuario);
+            evento.stopPropagation(); // senão seleciona a linha apagada
+            removerUsuario(usuario.id);
         };
         tdRemover.appendChild(btnRemover);
         linha.appendChild(tdRemover);
@@ -435,118 +424,152 @@ function renderTabelaUsuarios() {
     });
 }
 
-// Cria uma <td> com checkbox pra um campo booleano do usuário (homeLeitura, homeEscrita ou isADM)
-function criarCelulaCheckboxUsuario(usuario, campo) {
-    const td = document.createElement('td');
+function alternarAdmin(usuario) {
+    usuario.isADM = !usuario.isADM;
+    usuario.alterado = true;
+    renderArvorePastas(); // admin acessa tudo: a árvore muda
+}
+
+function criarCheckboxPasta(rotulo, marcado, desabilitado, aoMudar, dica = '') {
+    const label = document.createElement('label');
     const checkbox = document.createElement('input');
     checkbox.type = 'checkbox';
-    checkbox.checked = usuario[campo];
-    checkbox.onclick = (evento) => evento.stopPropagation(); // clicar no checkbox não deve "selecionar a linha" também
-    checkbox.onchange = () => alternarPermissaoUsuario(usuario, campo);
-    td.appendChild(checkbox);
-    return td;
+    checkbox.checked = marcado;
+    checkbox.disabled = desabilitado;
+    checkbox.onchange = () => aoMudar(checkbox.checked);
+    label.title = dica;
+    label.append(checkbox, ' ' + rotulo);
+    return label;
 }
-
-function alternarPermissaoUsuario(usuario, campo) {
-    usuario[campo] = !usuario[campo];
-    // TODO: PATCH /usuarios/{id} no futuro — atualiza Usuario.isADM ou a linha da
-    // pasta Home em UsuarioPasta, dependendo do campo
-}
-
-
-// ---- Render: árvore de pastas do usuário selecionado ----
 
 function renderArvorePastas() {
     const container = document.getElementById('arvorePastas');
     container.innerHTML = '';
 
-    const usuario = estadoUsuarios.usuarioSelecionado;
+    const usuario = usuarioSelecionado();
     if (!usuario) {
         container.innerHTML = '<p style="opacity:0.7; text-align:center;">Selecione um usuário na tabela ao lado.</p>';
         return;
     }
 
-    if (!MOCK_ACESSOS_PASTA[usuario]) MOCK_ACESSOS_PASTA[usuario] = {};
-    const acessos = MOCK_ACESSOS_PASTA[usuario];
+    if (arvorePastas.length === 0) {
+        container.innerHTML = '<p style="opacity:0.7; text-align:center;">Nenhuma pasta criada ainda.</p>';
+        return;
+    }
 
-    // Percorre a árvore recursivamente: desenha a pasta atual, depois cada filho
-    // (um nível mais indentado), depois os filhos dos filhos, etc.
-    function montarItem(pasta, profundidade) {
+    const acessos = permissoes[usuario.id] || {};
+
+    // herdado = o que as pastas de cima já permitem
+    function montarItem(pasta, profundidade, herdado) {
         const linha = document.createElement('div');
         linha.className = 'itemPasta';
         linha.style.paddingLeft = (profundidade * 18) + 'px';
 
-        const label = document.createElement('label');
-        const checkbox = document.createElement('input');
-        checkbox.type = 'checkbox';
-        checkbox.checked = !!acessos[pasta.id];
-        checkbox.onchange = () => alternarAcessoPasta(usuario, pasta.id, checkbox.checked);
+        const acesso = acessos[pasta.id] || { pode_ler: false, pode_escrever: false };
 
-        label.appendChild(checkbox);
-        label.append(' ' + pasta.nome);
-        linha.appendChild(label);
+        // Admin e herdado: marcado e travado
+        const travaLer = usuario.isADM || herdado.pode_ler;
+        const travaEscrever = usuario.isADM || herdado.pode_escrever;
+
+        const ler = criarCheckboxPasta('ler', travaLer || acesso.pode_ler, travaLer,
+            (valor) => alternarAcessoPasta(usuario.id, pasta.id, 'pode_ler', valor),
+            herdado.pode_ler ? 'Herdado da pasta acima' : '');
+        const escrever = criarCheckboxPasta('escrever', travaEscrever || acesso.pode_escrever, travaEscrever,
+            (valor) => alternarAcessoPasta(usuario.id, pasta.id, 'pode_escrever', valor),
+            herdado.pode_escrever ? 'Herdado da pasta acima' : '');
+
+        const nome = document.createElement('span');
+        nome.textContent = pasta.nome;
+
+        linha.append(nome, '\u00a0\u00a0', ler, '\u00a0\u00a0', escrever);
         container.appendChild(linha);
 
-        pasta.filhos.forEach(filho => montarItem(filho, profundidade + 1));
+        // Filhas herdam o que esta pasta e as de cima permitem
+        const paraFilhos = {
+            pode_ler: herdado.pode_ler || acesso.pode_ler,
+            pode_escrever: herdado.pode_escrever || acesso.pode_escrever,
+        };
+        pasta.filhos.forEach(filho => montarItem(filho, profundidade + 1, paraFilhos));
     }
 
-    MOCK_PASTAS.forEach(pasta => montarItem(pasta, 0));
+    arvorePastas.forEach(pasta => montarItem(pasta, 0, { pode_ler: false, pode_escrever: false }));
 }
 
-function alternarAcessoPasta(usuario, pastaId, temAcesso) {
-    MOCK_ACESSOS_PASTA[usuario][pastaId] = temAcesso;
-    // TODO: POST/DELETE em /usuarios/{id}/pastas/{pastaId} no futuro (linha em UsuarioPasta)
+function alternarAcessoPasta(usuarioId, pastaId, campo, valor) {
+    if (!permissoes[usuarioId]) permissoes[usuarioId] = {};
+
+    const acesso = permissoes[usuarioId][pastaId] || { pode_ler: false, pode_escrever: false };
+    acesso[campo] = valor;
+    permissoes[usuarioId][pastaId] = acesso;
+
+    permissoesAlteradas.add(usuarioId);
+
+    // Redesenha: as filhas mudam junto (mantendo a rolagem)
+    const arvore = document.getElementById('arvorePastas');
+    const rolagem = arvore.scrollTop;
+    renderArvorePastas();
+    arvore.scrollTop = rolagem;
 }
 
-
-// ---- Seleção de usuário, adicionar, remover, senha ----
-
-function selecionarUsuario(usuario) {
-    estadoUsuarios.usuarioSelecionado = usuario;
+async function selecionarUsuario(usuarioId) {
+    estadoUsuarios.usuarioSelecionadoId = usuarioId;
     document.getElementById('senhaUsuario').value = '';
     document.getElementById('confirmarSenha').value = '';
-    renderTabelaUsuarios(); // só pra marcar a linha ativa
+    renderTabelaUsuarios(); // marca a linha ativa
+
+    try {
+        await carregarPermissoes(usuarioId);
+    } catch (erro) {
+        tratarErro(erro);
+    }
     renderArvorePastas();
 }
 
 function adicionarUsuario() {
-    const novoId = proximoIdUsuario++;
-    const novoNome = `usuario${novoId}`; // por enquanto um nome automático; um formulário de nome real fica pro futuro
+    const nome = (prompt('Nome do novo usuário:') || '').trim();
+    if (!nome) return;
 
-    MOCK_USUARIOS_DB.push({ id: novoId, usuario: novoNome, isADM: false, homeLeitura: false, homeEscrita: false });
-    MOCK_ACESSOS_PASTA[novoNome] = {}; // nenhuma pasta marcada ainda
+    if (nome.length > 50) {
+        alert('O nome pode ter no máximo 50 caracteres.');
+        return;
+    }
 
-    selecionarUsuario(novoNome); // já seleciona o usuário novo pra você preencher os dados dele
+    // O banco ignora maiúsculas/minúsculas no UNIQUE
+    if (usuarios.some(u => u.usuario.toLowerCase() === nome.toLowerCase())) {
+        alert('Já existe um usuário com esse nome.');
+        return;
+    }
 
-    // A aba Info também depende da lista de usuários (listaNomesUsuarios()), então
-    // atualiza ela também — esse é o benefício de ter uma única base de dados mockada.
-    renderResumoUso();
-    renderListaUsuarios();
+    const id = proximoIdTemporario--;
+    usuarios.push({ id, usuario: nome, isADM: false, novo: true, alterado: false, senhaPendente: null });
+    permissoes[id] = {};
 
-    // TODO: POST /usuarios no futuro
+    selecionarUsuario(id); // a senha dele é definida no painel ao lado
 }
 
-function removerUsuario(usuario) {
-    const confirmado = confirm(`Remover ${usuario}? Essa ação não pode ser desfeita.`);
+function removerUsuario(usuarioId) {
+    const usuario = usuarios.find(u => u.id === usuarioId);
+    if (!usuario) return;
+
+    const confirmado = confirm(`Remover ${usuario.usuario}? Só vale depois de "Salvar e sair".`);
     if (!confirmado) return;
 
-    MOCK_USUARIOS_DB = MOCK_USUARIOS_DB.filter(u => u.usuario !== usuario);
-    delete MOCK_ACESSOS_PASTA[usuario];
+    usuarios = usuarios.filter(u => u.id !== usuarioId);
+    if (usuarioId > 0) removidos.push(usuarioId);
 
-    if (estadoUsuarios.usuarioSelecionado === usuario) {
-        estadoUsuarios.usuarioSelecionado = null;
+    delete permissoes[usuarioId];
+    permissoesAlteradas.delete(usuarioId);
+
+    if (estadoUsuarios.usuarioSelecionadoId === usuarioId) {
+        estadoUsuarios.usuarioSelecionadoId = null;
     }
 
     renderTabelaUsuarios();
     renderArvorePastas();
-    renderResumoUso();
-    renderListaUsuarios();
-
-    // TODO: DELETE /usuarios/{id} no futuro
 }
 
 function salvarSenhaUsuario() {
-    const usuario = estadoUsuarios.usuarioSelecionado;
+    const usuario = usuarioSelecionado();
     if (!usuario) {
         alert('Selecione um usuário primeiro.');
         return;
@@ -560,26 +583,44 @@ function salvarSenhaUsuario() {
         return;
     }
 
-    // TODO: PATCH /usuarios/{id} no futuro, mandando a senha pro backend fazer o hash com bcrypt
-    alert(`Senha de ${usuario} atualizada (simulado — nada foi salvo de verdade ainda).`);
+    // Mesmas regras da API: 5 a 72 bytes (bcrypt)
+    if (senha.length < 5 || new TextEncoder().encode(senha).length > 72) {
+        alert('A senha deve ter de 5 a 72 caracteres.');
+        return;
+    }
+
+    usuario.senhaPendente = senha;
     document.getElementById('senhaUsuario').value = '';
     document.getElementById('confirmarSenha').value = '';
+    alert(`Senha de ${usuario.usuario} pendente: vale depois de "Salvar e sair".`);
 }
 
 function inicializarAbaUsuarios() {
+    estadoUsuarios.usuarioSelecionadoId = null;
     renderTabelaUsuarios();
-    if (MOCK_USUARIOS_DB.length > 0) {
-        selecionarUsuario(MOCK_USUARIOS_DB[0].usuario);
+
+    if (usuarios.length > 0) {
+        selecionarUsuario(usuarios[0].id);
+    } else {
+        renderArvorePastas();
     }
 }
 
 
 // ======================================================================
 // ABA ESPECIFICAÇÕES
-// Simula a tabela MetaDados (config global de espaço máximo da nuvem)
 // ======================================================================
 
-let MOCK_ESPACO_MAXIMO_KB = 500 * 1024 * 1024; // 500Gb, na mesma unidade (KB) que o resto do sistema usa
+// GET /admin/especificacoes
+// -> { disco_total_kb, ocupado_fora_nuvem_kb, ocupado_nuvem_kb, espaco_maximo_kb }
+async function carregarEspecificacoes() {
+    const dados = await apiJson('/api/admin/especificacoes');
+
+    document.getElementById('valorDiscoTotal').textContent = formatarTamanho(dados.disco_total_kb);
+    document.getElementById('valorForaNuvem').textContent = formatarTamanho(dados.ocupado_fora_nuvem_kb);
+    document.getElementById('valorNuvem').textContent = formatarTamanho(dados.ocupado_nuvem_kb);
+    document.getElementById('inputEspacoMaximo').value = formatarTamanho(dados.espaco_maximo_kb);
+}
 
 function aplicarEspacoMaximo() {
     const input = document.getElementById('inputEspacoMaximo');
@@ -590,29 +631,132 @@ function aplicarEspacoMaximo() {
         return;
     }
 
-    MOCK_ESPACO_MAXIMO_KB = kb;
-    input.value = formatarTamanho(kb); // reescreve já formatado, confirmando visualmente o que foi entendido
-    // TODO: PATCH /metadados no futuro (tabela MetaDados.espacoMaximoNuvem_kb)
-    alert(`Espaço máximo atualizado para ${formatarTamanho(kb)} (simulado — nada foi salvo de verdade ainda).`);
-}
-
-// Entende textos tipo "500Gb", "800 Mb", "1.5gb" e devolve o valor em KB
-// (mesma unidade que tamanho_kb usa em Arquivo e MetaDados no banco real).
-// Reaproveita formatarTamanho() (definida lá em cima, na aba Info) pro caminho inverso.
-function converterParaKb(texto) {
-    const match = texto.trim().match(/^([\d.,]+)\s*(kb|mb|gb)$/i);
-    if (!match) return null;
-
-    const numero = parseFloat(match[1].replace(',', '.'));
-    if (isNaN(numero)) return null;
-
-    const unidade = match[2].toLowerCase();
-    if (unidade === 'gb') return Math.round(numero * 1024 * 1024);
-    if (unidade === 'mb') return Math.round(numero * 1024);
-    return Math.round(numero);
+    espacoMaximoPendenteKb = kb;
+    input.value = formatarTamanho(kb); // mostra o que foi entendido
+    alert(`Espaço máximo de ${formatarTamanho(kb)} pendente: vale depois de "Salvar e sair".`);
 }
 
 
-mostrarInfo();
-inicializarAbaInfo();
-inicializarAbaUsuarios();
+// ======================================================================
+// SALVAR E SAIR
+// ======================================================================
+
+async function salvar_e_sair() {
+    // Novo usuário precisa de senha
+    const semSenha = usuarios.filter(u => u.novo && !u.senhaPendente);
+    if (semSenha.length > 0) {
+        alert(`Defina a senha de: ${semSenha.map(u => u.usuario).join(', ')}`);
+        mostrarUsuarios();
+        selecionarUsuario(semSenha[0].id);
+        return;
+    }
+
+    const erros = [];
+
+    // Cada passo que falha entra na lista, e o resto segue
+    async function passo(descricao, funcao) {
+        try {
+            await funcao();
+        } catch (erro) {
+            console.log(erro);
+            erros.push(descricao + (erro.detalhe ? ': ' + erro.detalhe : ''));
+        }
+    }
+
+    // 1) Criações, alterações e permissões
+    for (const usuario of usuarios) {
+        let idReal = usuario.id;
+
+        if (usuario.novo) {
+            try {
+                const criado = await apiJson('/api/admin/usuarios', 'POST', {
+                    usuario: usuario.usuario,
+                    senha: usuario.senhaPendente,
+                    isADM: usuario.isADM,
+                });
+                idReal = criado.id;
+            } catch (erro) {
+                console.log(erro);
+                erros.push(`criar ${usuario.usuario}` + (erro.detalhe ? ': ' + erro.detalhe : ''));
+                continue; // sem id real não dá pra gravar permissões
+            }
+        } else if (usuario.alterado || usuario.senhaPendente) {
+            const corpo = { isADM: usuario.isADM };
+            if (usuario.senhaPendente) corpo.senha = usuario.senhaPendente;
+            await passo(`atualizar ${usuario.usuario}`, () => apiJson(`/api/admin/usuarios/${usuario.id}`, 'PATCH', corpo));
+        }
+
+        if (permissoesAlteradas.has(usuario.id)) {
+            // Manda só as pastas com algum acesso
+            const lista = Object.entries(permissoes[usuario.id] || {})
+                .filter(([, acesso]) => acesso.pode_ler || acesso.pode_escrever)
+                .map(([pastaId, acesso]) => ({
+                    pasta_id: Number(pastaId),
+                    pode_ler: acesso.pode_ler,
+                    pode_escrever: acesso.pode_escrever,
+                }));
+
+            await passo(`permissões de ${usuario.usuario}`,
+                () => apiJson(`/api/admin/usuarios/${idReal}/permissoes`, 'PUT', { permissoes: lista }));
+        }
+    }
+
+    // 2) Remoções por último: se trocar o único admin, o novo já existe
+    for (const id of removidos) {
+        await passo(`remover usuário ${id}`, () => apiJson(`/api/admin/usuarios/${id}`, 'DELETE'));
+    }
+
+    // 3) Espaço máximo
+    if (espacoMaximoPendenteKb !== null) {
+        await passo('espaço máximo', () => apiJson('/api/admin/metadados', 'PATCH', { espaco_maximo_kb: espacoMaximoPendenteKb }));
+    }
+
+    if (erros.length > 0) {
+        alert('Não foi possível salvar:\n- ' + erros.join('\n- ') + '\n\nA tela foi recarregada com o que está salvo.');
+        await carregarTudo();
+        return;
+    }
+
+    window.location.href = 'areaArquivos.html';
+}
+
+
+// ---- Carga inicial ----
+
+async function carregarTudo() {
+    try {
+        // GET /admin/usuarios -> { usuarios: [{ id, usuario, isADM }] }
+        const dadosUsuarios = await apiJson('/api/admin/usuarios');
+        usuariosServidor = dadosUsuarios.usuarios.map(u => ({ ...u, isADM: !!u.isADM }));
+        usuarios = usuariosServidor.map(u => ({ ...u, novo: false, alterado: false, senhaPendente: null }));
+
+        // GET /admin/pastas -> { pastas: [{ id, nome, Pasta_pai_id }] }
+        const dadosPastas = await apiJson('/api/admin/pastas');
+        pastasPlanas = dadosPastas.pastas;
+        arvorePastas = montarArvore(pastasPlanas);
+
+        await carregarEspecificacoes();
+    } catch (erro) {
+        tratarErro(erro);
+        return;
+    }
+
+    // Zera o que estava pendente
+    removidos = [];
+    Object.keys(permissoes).forEach(chave => delete permissoes[chave]);
+    permissoesAlteradas.clear();
+    espacoMaximoPendenteKb = null;
+
+    inicializarAbaInfo();
+    inicializarAbaUsuarios();
+}
+
+
+async function iniciar() {
+    if (await verificarAcessoAdmin()) {
+        mostrarInfo();
+        carregarTudo();
+    }
+}
+
+iniciar();

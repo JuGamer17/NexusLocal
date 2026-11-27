@@ -29,10 +29,15 @@ CREATE TABLE Usuario (
 -- Pastas do espaco de armazenamento compartilhado.
 -- Existem independentes dos usuarios; quem acessa o que e definido
 -- na tabela de ligacao UsuarioPasta.
+-- Pasta_pai_id: pasta onde esta (NULL = primeiro nivel); CASCADE apaga as subpastas.
 CREATE TABLE Pasta (
-    id   INT          NOT NULL AUTO_INCREMENT,
-    nome VARCHAR(100) NOT NULL,
-    PRIMARY KEY (id)
+    id           INT          NOT NULL AUTO_INCREMENT,
+    nome         VARCHAR(100) NOT NULL,
+    Pasta_pai_id INT          NULL,
+    PRIMARY KEY (id),
+    CONSTRAINT fk_pasta_pai
+        FOREIGN KEY (Pasta_pai_id) REFERENCES Pasta (id)
+        ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
 -- Configuracao global da nuvem (ex: espaco maximo). Sem FK.
@@ -86,26 +91,21 @@ CREATE TABLE Arquivo (
 ) ENGINE=InnoDB;
 
 -- Log de acessos: UMA linha por acao individual (leitura ou escrita).
--- Essa granularidade permite os filtros "hoje / 7 dias / 1 mes" com
--- WHERE data_hora >= X. O volume de dados de cada acesso NAO e
--- duplicado aqui: a API faz JOIN com Arquivo para pegar tamanho_kb.
--- INDEX em data_hora: acelera exatamente esses filtros por periodo.
--- ON DELETE CASCADE: apagar usuario ou arquivo apaga os logs dele.
+-- Guarda uma COPIA do nome e do tamanho do arquivo: apagar o arquivo mantem
+-- o historico (Arquivo_id vira NULL). Apagar o usuario apaga o historico dele.
+-- INDEX em data_hora: acelera os filtros por periodo (hoje / 7 dias / 1 mes).
 CREATE TABLE LogAcesso (
-    id         INT                       NOT NULL AUTO_INCREMENT,
-    Usuario_id INT                       NOT NULL,
-    Arquivo_id INT                       NOT NULL,
-    tipo_acao  ENUM('leitura','escrita') NOT NULL,
-    data_hora  DATETIME                  NOT NULL,
+    id           INT          NOT NULL AUTO_INCREMENT,
+    Usuario_id   INT          NOT NULL,
+    Arquivo_id   INT          NULL,            -- vira NULL se o arquivo for apagado
+    arquivo_nome VARCHAR(255) NOT NULL,        -- copia, para o historico sobreviver
+    tamanho_kb   INT          NOT NULL,        -- copia
+    tipo_acao    ENUM('leitura','escrita') NOT NULL,
+    data_hora    DATETIME     NOT NULL,
     PRIMARY KEY (id),
     INDEX idx_logacesso_data_hora (data_hora),
-    CONSTRAINT fk_logacesso_usuario
-        FOREIGN KEY (Usuario_id) REFERENCES Usuario (id)
-        ON DELETE CASCADE,
-    CONSTRAINT fk_logacesso_arquivo
-        FOREIGN KEY (Arquivo_id) REFERENCES Arquivo (id)
-        ON DELETE CASCADE
+    CONSTRAINT fk_logacesso_usuario FOREIGN KEY (Usuario_id) REFERENCES Usuario (id) ON DELETE CASCADE,
+    CONSTRAINT fk_logacesso_arquivo FOREIGN KEY (Arquivo_id) REFERENCES Arquivo (id) ON DELETE SET NULL
 ) ENGINE=InnoDB;
-
 
 

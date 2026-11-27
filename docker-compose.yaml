@@ -1,6 +1,7 @@
 services:
   web:
     image: nginx:alpine
+    restart: unless-stopped
     ports:
       - "8080:80"
     volumes:
@@ -13,11 +14,12 @@ services:
         limits:
           cpus: "2"
           memory: 1024M
-
+  
   # Sem porta no host
   mysql:
     image: mysql:8.4
     container_name: mysql
+    restart: unless-stopped
     env_file:
       - ./mysql.env   # Senhas
     environment:
@@ -27,15 +29,16 @@ services:
       - ./DB:/var/lib/mysql                        # Dados
       - ./SQLinit:/docker-entrypoint-initdb.d:ro   # Scripts iniciais
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
       interval: 10s
       timeout: 5s
       retries: 10
-      start_period: 30s
+      start_period: 600s
 
   api:
     build: ./api
     container_name: api
+    restart: unless-stopped
     env_file:
       - ./api/.env
     depends_on:
@@ -44,8 +47,8 @@ services:
     expose:
       - "8000"
     volumes:
-      - D:\Data docker\Storage:/app/storage
-      - D:\Data Docker\logs:/app/logs
+      - ./api/app/storage:/app/storage
+      - ./api/logs:/app/logs
     deploy:
       resources:
         limits:

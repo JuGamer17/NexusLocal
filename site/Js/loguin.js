@@ -4,16 +4,23 @@
 // Só pra decidir quando mostrar "Esqueci minha senha"
 const ADMIN_USER_PADRAO = "ADMIN";
 
-// Token do 1º login, só em memória (usado na troca de senha)
-let TOKEN_TROCA_SENHA = null;
+// A API exige este cabeçalho em quem altera dados (proteção contra CSRF)
+const CABECALHO_API = { "X-Requested-With": "nexuslocal" };
 
-// Limpa sobras dos testes sem API
+// true depois de um login que exige trocar a senha (o cookie já existe)
+let TROCA_PENDENTE = false;
+
+// Sem nome = recuperação do admin (sem login)
+function definirTituloTroca(nome) {
+    document.getElementById('tituloAlterarSenha').textContent =
+        nome ? `Altere sua senha, ${nome}` : 'Altere sua senha de admin';
+}
+
+// Limpa sobras de versões antigas (o token agora fica num cookie HttpOnly)
+localStorage.removeItem('token');
 localStorage.removeItem('senhaAdmin');
 localStorage.removeItem('emailRecuperacaoAdmin');
 localStorage.removeItem('primeiroAcessoAdminConcluido');
-if (localStorage.getItem('token') === 'testMode') {
-    localStorage.removeItem('token');
-}
 
 
 // ---- Troca entre as 3 telas ----
@@ -59,6 +66,7 @@ button.addEventListener('click', async function(){
     try {
         response = await fetch("/api/login", {
             method: "POST",
+            headers: CABECALHO_API,
             body: formData
         });
     } catch (erro) {
@@ -82,14 +90,15 @@ button.addEventListener('click', async function(){
 
     const data = await response.json();
 
+    // O cookie de sessão já foi gravado pela API (o corpo também traz o token, mas o site não usa)
     // 1º login: tem que trocar a senha antes de entrar
     if (data.precisa_trocar_senha) {
-        TOKEN_TROCA_SENHA = data.access_token;
+        TROCA_PENDENTE = true;
+        definirTituloTroca(data.usuario);
         mostrarTelaAlterarSenhaAdmin();
         return;
     }
 
-    localStorage.setItem("token", data.access_token);
     window.location.href = "areaArquivos.html";
 });
 
@@ -113,11 +122,13 @@ function confirmarCodigoRecuperacao() {
         return;
     }
 
+    TROCA_PENDENTE = false;      // veio da recuperação, não do login
+    definirTituloTroca(null);
     mostrarTelaAlterarSenhaAdmin();
 }
 
 
-// ---- Nova senha do admin (1º login: real; recuperação: simulada) ----
+// ---- Nova senha (1º login: real; recuperação: simulada) ----
 
 async function salvarNovaSenhaAdmin() {
     const novaSenha = document.getElementById('novaSenhaAdmin').value;
@@ -129,14 +140,20 @@ async function salvarNovaSenhaAdmin() {
         return;
     }
 
+    // Mesmas regras da API: 5 a 72 bytes (bcrypt)
+    if (novaSenha.length < 5 || new TextEncoder().encode(novaSenha).length > 72) {
+        alert('A senha deve ter de 5 a 72 caracteres.');
+        return;
+    }
+
     // E-mail ainda não é enviado (sem coluna no banco)
     if (email && !email.includes('@')) {
         alert('Digite um e-mail válido para recuperação.');
         return;
     }
 
-    // Veio da recuperação (sem token): simulado
-    if (!TOKEN_TROCA_SENHA) {
+    // Veio da recuperação (sem login): simulado
+    if (!TROCA_PENDENTE) {
         // TODO: recuperação por código no servidor
         alert('[SIMULADO] Senha não alterada: a rota ainda não existe.');
         mostrarTelaLogin();
@@ -148,9 +165,10 @@ async function salvarNovaSenhaAdmin() {
 
     let response;
     try {
+        // O cookie da sessão vai sozinho
         response = await fetch("/api/admin/senha", {
             method: "PATCH",
-            headers: { "Authorization": "Bearer " + TOKEN_TROCA_SENHA },
+            headers: CABECALHO_API,
             body: formData
         });
     } catch (erro) {
@@ -159,11 +177,17 @@ async function salvarNovaSenhaAdmin() {
     }
 
     if (!response.ok) {
-        alert(`Não foi possível alterar a senha (${response.status}).`);
+        // Mostra o motivo da API
+        let motivo = '';
+        try {
+            const corpo = await response.json();
+            if (typeof corpo.detail === 'string') motivo = corpo.detail;
+        } catch (erro) { }
+        alert(`Não foi possível alterar a senha (${response.status}). ${motivo}`);
         return;
     }
 
-    TOKEN_TROCA_SENHA = null;
+    TROCA_PENDENTE = false;
     document.getElementById('novaSenhaAdmin').value = '';
     document.getElementById('confirmarNovaSenhaAdmin').value = '';
     alert('Senha alterada. Entre com a nova senha.');

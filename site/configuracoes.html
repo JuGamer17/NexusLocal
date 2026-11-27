@@ -86,15 +86,12 @@
 
                 <div id="usuariosColunas">
 
-                    <!-- Coluna A: tabela de usuários, com toggles rápidos de leitura/escrita
-                         (referentes à pasta Home) e admin, mais o botão de remover -->
+                    <!-- Tabela de usuários: toggle de admin e botão de remover (as permissões por pasta ficam na árvore ao lado) -->
                     <div id="colunaTabelaUsuarios">
                         <table id="tabelaUsuarios">
                             <thead>
                                 <tr>
                                     <th>Usuários</th>
-                                    <th>leitura</th>
-                                    <th>escrita</th>
                                     <th>admin</th>
                                     <th>remover</th>
                                 </tr>
@@ -135,9 +132,9 @@
                 <h2>Especificações do Sistema</h2>
 
                 <div id="listaEspecificacoes">
-                    <p>Tamanho máximo do disco onde instalado: <span class="valorEspecificacao">932,6Gb</span></p>
-                    <p>Espaço ocupado por itens não nuvem: <span class="valorEspecificacao">123,8Gb</span></p>
-                    <p>Espaço ocupado por itens da nuvem: <span class="valorEspecificacao">250,5Gb</span></p>
+                    <p>Tamanho máximo do disco onde instalado: <span class="valorEspecificacao" id="valorDiscoTotal">...</span></p>
+                    <p>Espaço ocupado por itens não nuvem: <span class="valorEspecificacao" id="valorForaNuvem">...</span></p>
+                    <p>Espaço ocupado por itens da nuvem: <span class="valorEspecificacao" id="valorNuvem">...</span></p>
                     <p>
                         Espaço máximo de uso da NexusLocal:
                         <input type="text" id="inputEspacoMaximo" value="500Gb">
